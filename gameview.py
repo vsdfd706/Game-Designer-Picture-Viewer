@@ -15,6 +15,11 @@ except ImportError:
     print("需要 Pillow：pip install Pillow")
     sys.exit(1)
 
+try:
+    from PIL import ImageGrab
+except ImportError:
+    ImageGrab = None
+
 import pyglet
 from pyglet.window import key, mouse
 from pyglet.graphics import Batch, Group
@@ -50,6 +55,11 @@ ANISO_EXT = 0x84FE
 # Formats that Pillow registers but that are not still images are excluded.
 NON_IMAGE_FORMATS = {"PDF", "EPS", "PS"}
 
+# Ctrl+V pasted screenshots are saved next to the app so they survive a restart.
+# Set False to keep them in memory only (status bar will show "剪贴板" as source).
+PASTE_AUTOSAVE = True
+PASTE_DIR_NAME = "Pastes"
+
 
 def _supported_extensions():
     """Every extension Pillow can decode, plus common aliases it does not list."""
@@ -79,6 +89,13 @@ def _make_filter():
 
 IMAGE_FILTER = _make_filter()
 
+SAVE_FILTER = ("PNG 图片\0*.png\0"
+               "JPEG 图片\0*.jpg;*.jpeg\0"
+               "BMP 图片\0*.bmp\0"
+               "WebP 图片\0*.webp\0"
+               "GIF 图片\0*.gif\0"
+               "所有文件\0*.*\0\0")
+
 MAGIC = (
     (b"\x89PNG\r\n\x1a\n", "PNG"),
     (b"\xff\xd8\xff", "JPEG"),
@@ -92,6 +109,7 @@ EXT_FORMAT = {
     ".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".jfif": "JPEG",
     ".jpe": "JPEG", ".pjpeg": "JPEG", ".gif": "GIF", ".bmp": "BMP",
     ".tif": "TIFF", ".tiff": "TIFF", ".ico": "ICO", ".psd": "PSD",
+    ".webp": "WEBP",
 }
 NEEDS_PLUGIN = {".heic", ".heif", ".avif", ".jxl"}
 
@@ -157,53 +175,67 @@ def describe_error(path, exc):
 # Native Windows pickers. The bundled Python has no tkinter, so Win32 common
 # dialogs are used instead. Other platforms fall back to tkinter.
 # ---------------------------------------------------------------------------
-def win_pick_file():
+class OPENFILENAMEW(ctypes.Structure):
+    _fields_ = [
+        ("lStructSize", ctypes.wintypes.DWORD),
+        ("hwndOwner", ctypes.wintypes.HWND),
+        ("hInstance", ctypes.wintypes.HINSTANCE),
+        ("lpstrFilter", ctypes.wintypes.LPCWSTR),
+        ("lpstrCustomFilter", ctypes.wintypes.LPWSTR),
+        ("nMaxCustFilter", ctypes.wintypes.DWORD),
+        ("nFilterIndex", ctypes.wintypes.DWORD),
+        ("lpstrFile", ctypes.wintypes.LPWSTR),
+        ("nMaxFile", ctypes.wintypes.DWORD),
+        ("lpstrFileTitle", ctypes.wintypes.LPWSTR),
+        ("nMaxFileTitle", ctypes.wintypes.DWORD),
+        ("lpstrInitialDir", ctypes.wintypes.LPCWSTR),
+        ("lpstrTitle", ctypes.wintypes.LPCWSTR),
+        ("Flags", ctypes.wintypes.DWORD),
+        ("nFileOffset", ctypes.wintypes.WORD),
+        ("nFileExtension", ctypes.wintypes.WORD),
+        ("lpstrDefExt", ctypes.wintypes.LPCWSTR),
+        ("lCustData", ctypes.wintypes.LPARAM),
+        ("lpfnHook", ctypes.c_void_p),
+        ("lpTemplateName", ctypes.wintypes.LPCWSTR),
+        ("pvReserved", ctypes.c_void_p),
+        ("dwReserved", ctypes.wintypes.DWORD),
+        ("FlagsEx", ctypes.wintypes.DWORD),
+    ]
+
+
+def _common_file_dialog(save, default_name=""):
     from ctypes import wintypes
 
-    class OPENFILENAMEW(ctypes.Structure):
-        _fields_ = [
-            ("lStructSize", wintypes.DWORD),
-            ("hwndOwner", wintypes.HWND),
-            ("hInstance", wintypes.HINSTANCE),
-            ("lpstrFilter", wintypes.LPCWSTR),
-            ("lpstrCustomFilter", wintypes.LPWSTR),
-            ("nMaxCustFilter", wintypes.DWORD),
-            ("nFilterIndex", wintypes.DWORD),
-            ("lpstrFile", wintypes.LPWSTR),
-            ("nMaxFile", wintypes.DWORD),
-            ("lpstrFileTitle", wintypes.LPWSTR),
-            ("nMaxFileTitle", wintypes.DWORD),
-            ("lpstrInitialDir", wintypes.LPCWSTR),
-            ("lpstrTitle", wintypes.LPCWSTR),
-            ("Flags", wintypes.DWORD),
-            ("nFileOffset", wintypes.WORD),
-            ("nFileExtension", wintypes.WORD),
-            ("lpstrDefExt", wintypes.LPCWSTR),
-            ("lCustData", wintypes.LPARAM),
-            ("lpfnHook", ctypes.c_void_p),
-            ("lpTemplateName", wintypes.LPCWSTR),
-            ("pvReserved", ctypes.c_void_p),
-            ("dwReserved", wintypes.DWORD),
-            ("FlagsEx", wintypes.DWORD),
-        ]
-
     flags = 0x00000008 | 0x00001000 | 0x00000800 | 0x00000004
-    file_buf = ctypes.create_unicode_buffer(32768)
-    filter_buf = ctypes.create_unicode_buffer(IMAGE_FILTER)
+    if save:
+        flags |= 0x00000002          # OFN_OVERWRITEPROMPT
+    file_buf = ctypes.create_unicode_buffer(default_name or "", 32768)
+    filter_buf = ctypes.create_unicode_buffer(SAVE_FILTER if save else IMAGE_FILTER)
     ofn = OPENFILENAMEW()
     ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
     ofn.lpstrFilter = ctypes.cast(filter_buf, wintypes.LPCWSTR)
     ofn.lpstrFile = ctypes.cast(file_buf, wintypes.LPWSTR)
     ofn.nMaxFile = len(file_buf)
     ofn.Flags = flags
-    ofn.lpstrTitle = "打开图片"
-
-    api = ctypes.windll.comdlg32.GetOpenFileNameW
+    ofn.lpstrTitle = "另存为图片" if save else "打开图片"
+    if save:
+        ofn.lpstrDefExt = "png"
+    api = (ctypes.windll.comdlg32.GetSaveFileNameW if save
+           else ctypes.windll.comdlg32.GetOpenFileNameW)
     api.argtypes = [ctypes.POINTER(OPENFILENAMEW)]
     api.restype = wintypes.BOOL
     if not api(ctypes.byref(ofn)):
         return ""
     return file_buf.value
+
+
+def win_pick_file():
+    return _common_file_dialog(False)
+
+
+def win_save_file(default_name=""):
+    from ctypes import wintypes
+    return _common_file_dialog(True, default_name)
 
 
 def win_pick_folder():
@@ -257,6 +289,37 @@ def pick_image_file():
     root.withdraw()
     path = filedialog.askopenfilename(
         filetypes=[("图片", "*" + " *".join(sorted(SUPPORTED_EXTS))), ("所有", "*.*")])
+    root.destroy()
+    return path
+
+
+def save_image_to(img, path):
+    """Save a PIL image, picking the encoder from the extension the user typed."""
+    fmt = EXT_FORMAT.get(Path(path).suffix.lower(), "PNG")
+    out = img
+    if fmt == "JPEG" and out.mode in ("RGBA", "LA", "P"):
+        bg = Image.new("RGB", out.size, (255, 255, 255))
+        rgba = out.convert("RGBA")
+        bg.paste(rgba, mask=rgba.getchannel("A"))
+        out = bg
+    elif out.mode not in ("RGB", "RGBA", "L", "LA"):
+        out = out.convert("RGBA")
+    out.save(path, fmt)
+    return fmt
+
+
+def pick_save_file(default_name=""):
+    if sys.platform == "win32":
+        return win_save_file(default_name)
+    import tkinter as tk
+    from tkinter import filedialog
+    root = tk.Tk()
+    root.withdraw()
+    path = filedialog.asksaveasfilename(
+        initialfile=default_name or "截图.png",
+        filetypes=[("PNG 图片", "*.png"), ("JPEG 图片", "*.jpg"),
+                   ("BMP 图片", "*.bmp"), ("WebP 图片", "*.webp"),
+                   ("所有文件", "*.*")])
     root.destroy()
     return path
 
@@ -559,6 +622,28 @@ class ImageLoader:
                 emit((req, None, None, "", describe_error(path, exc), "error"))
 
         threading.Thread(target=worker, daemon=True, name="viewer-load").start()
+
+    def set_pil(self, img, path=""):
+        """Accept an in-memory image (clipboard paste) without a disk round-trip.
+
+        Uses the same request guard as load(), so a decode still in flight from
+        a previous open cannot overwrite the freshly pasted picture.
+        """
+        if path != self.path:
+            self.rotation = 0
+        self.path = path
+        if path and Path(path).suffix.lower() == ".png":
+            self.format = "PNG"
+        elif not path:
+            self.format = "剪贴板"
+        else:
+            self.format = ""
+        req = self._load_req + 1
+        self._load_req = req
+        source = self._normalize(img.copy())
+        with self._lock:
+            self._load_result = (req, source, self._make_display(source),
+                                 self.format, None, "full")
 
     def poll(self):
         with self._lock:
@@ -1397,6 +1482,10 @@ class ImageWindow(pyglet.window.Window):
             self._toggle_fullscreen()
         elif sym == key.O and mods & key.MOD_CTRL:
             self._open_dialog()
+        elif sym == key.V and mods & key.MOD_CTRL:
+            self._paste()
+        elif sym == key.S and mods & key.MOD_CTRL:
+            self._save_as()
         elif sym in (key.RIGHT, key.DOWN):
             self._next()
         elif sym in (key.LEFT, key.UP):
@@ -1466,6 +1555,100 @@ class ImageWindow(pyglet.window.Window):
             self._prev()
         elif btn == self.b_next:
             self._next()
+
+    def _paste(self):
+        """Ctrl+V: take an image straight from the system clipboard."""
+        if ImageGrab is None or not hasattr(ImageGrab, "grabclipboard"):
+            self.toast.show("当前环境不支持读取剪贴板图片", "warn")
+            return
+        try:
+            data = ImageGrab.grabclipboard()
+        except Exception as exc:
+            self.toast.show(f"读取剪贴板失败：{exc}", "error")
+            return
+
+        if isinstance(data, list):       # files copied in Explorer
+            for p in data:
+                if Path(str(p)).suffix.lower() in SUPPORTED_EXTS:
+                    self._open(str(p))
+                    return
+            self.toast.show("剪贴板里没有图片文件", "warn")
+            return
+
+        if not isinstance(data, Image.Image):
+            self.toast.show("剪贴板里没有图片 — 先截屏，再按 Ctrl+V", "warn")
+            return
+
+        img = data
+        saved = self._save_paste(img) if PASTE_AUTOSAVE else ""
+        if saved:
+            folder = os.path.dirname(saved)
+            self.file_list = build_file_list(folder)
+            if saved in self.file_list:
+                self.file_idx = self.file_list.index(saved)
+            self._build_thumbs(folder)
+        else:
+            self.file_list = []
+            self.file_idx = 0
+            self._clear_thumbs()
+
+        self.error_info = None
+        self._last_fit_path = None       # force a fit even when path is empty
+        self.loader.set_pil(img, saved)
+        tail = f" → {os.path.basename(saved)}" if saved else "（仅内存）"
+        self.toast.show(f"已粘贴 {img.width}×{img.height}{tail}", "ok")
+
+    def _save_paste(self, img):
+        try:
+            base = os.path.dirname(
+                sys.executable if getattr(sys, "frozen", False) else __file__)
+            folder = os.path.join(base, PASTE_DIR_NAME)
+            os.makedirs(folder, exist_ok=True)
+            stem = time.strftime("截图_%Y%m%d_%H%M%S")
+            path = os.path.join(folder, stem + ".png")
+            i = 1
+            while os.path.exists(path):
+                path = os.path.join(folder, f"{stem}_{i}.png")
+                i += 1
+            out = img if img.mode in ("RGB", "RGBA", "L", "LA") else img.convert("RGBA")
+            out.save(path)
+            return path
+        except Exception:
+            return ""
+
+    def _save_as(self):
+        """Ctrl+S: save the current image under a name and folder of your choice."""
+        source = self.loader.rotated_source()   # include any rotation applied
+        if source is None:
+            self.toast.show("先打开或粘贴一张图片再保存", "warn")
+            return
+        if self.loader.path and os.path.isfile(self.loader.path):
+            default = self.loader.path       # dialog opens in the current folder
+        else:
+            default = time.strftime("截图_%Y%m%d_%H%M%S.png")
+        try:
+            path = pick_save_file(default)
+        except Exception as exc:
+            self.toast.show(f"保存对话框打开失败：{exc}", "error")
+            return
+        if not path:
+            return
+        try:
+            fmt = save_image_to(source, path)
+        except Exception as exc:
+            self.toast.show(f"保存失败：{exc}", "error")
+            return
+
+        self.loader.path = path
+        self.loader.format = fmt
+        self._last_fit_path = path
+        folder = os.path.dirname(path)
+        self.file_list = build_file_list(folder)
+        if path in self.file_list:
+            self.file_idx = self.file_list.index(path)
+        self._build_thumbs(folder)
+        self.set_caption(f"图片查看器 — {os.path.basename(path)}")
+        self.toast.show(f"已保存：{os.path.basename(path)}", "ok")
 
     def _open_dialog(self):
         try:

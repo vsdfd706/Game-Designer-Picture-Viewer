@@ -34,6 +34,7 @@ echo Installing dependencies...
 echo Building EXE...
 "%PY%" -m PyInstaller --onefile --noconsole --name ImageViewer ^
     --icon app.ico ^
+    --hidden-import PIL.ImageGrab ^
     --hidden-import pyglet ^
     --hidden-import pyglet.gl ^
     --hidden-import pyglet.graphics ^
