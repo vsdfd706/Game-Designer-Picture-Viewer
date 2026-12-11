@@ -8,3 +8,8 @@ __pycache__/
 .DS_Store
 Thumbs.db
 .workbuddy/
+
+# Local brand/design assets are not distributed with the app repository
+brand_system/
+icon_work/
+icon_preview_current.png

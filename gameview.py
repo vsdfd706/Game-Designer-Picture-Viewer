@@ -6,11 +6,11 @@
 Python : 3.10+
 依赖   : Pillow, pyglet 2.x
 """
-import sys, os, time, threading, ctypes, queue
+import sys, os, time, threading, ctypes, queue, subprocess
 from pathlib import Path
 
 try:
-    from PIL import Image, ImageDraw
+    from PIL import Image, ImageDraw, ImageFilter, ImageChops
 except ImportError:
     print("需要 Pillow：pip install Pillow")
     sys.exit(1)
@@ -49,6 +49,30 @@ from ui import theme as T
 from ui.theme import *                      # colours, fonts, layout tokens
 from ui.widgets import Button as Btn, Toast, Tooltip
 
+
+def _ensure_brand_font():
+    """Register HarmonyOS Sans SC with pyglet so UI text matches the brand.
+
+    If the font is already installed system-wide, pyglet sees it directly.
+    Otherwise load the bundled TTF (works from both source and onefile exe,
+    where PyInstaller unpacks data to sys._MEIPASS).
+    """
+    if pyglet.font.have_font("HarmonyOS Sans SC"):
+        return
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    for rel in ("assets/fonts/HarmonyOS_Sans_SC_Regular.ttf",
+                "assets/fonts/HarmonyOS_Sans_SC_Bold.ttf"):
+        path = os.path.join(base, rel)
+        if os.path.isfile(path):
+            try:
+                pyglet.font.add_file(path)
+            except Exception as exc:
+                print("字体加载失败:", rel, exc)
+    # If it is still unavailable, FONT_UI falls through to Microsoft YaHei.
+
+
+_ensure_brand_font()
+
 ANISO_EXT_MAX = 0x84FF
 ANISO_EXT = 0x84FE
 
@@ -59,6 +83,110 @@ NON_IMAGE_FORMATS = {"PDF", "EPS", "PS"}
 # Set False to keep them in memory only (status bar will show "剪贴板" as source).
 PASTE_AUTOSAVE = True
 PASTE_DIR_NAME = "Pastes"
+
+APP_VERSION = "1.2.0"
+
+
+# ---------------------------------------------------------------------------
+# Right-click menu registry — THE extension point.
+#
+# Adding a feature = adding one dict below. Layout, hit-testing, separators,
+# hints and dispatch are all derived from this list; no drawing or event code
+# needs to change. Fields:
+#   label  : str, or callable(ctx) -> str for labels that change with state
+#   group  : consecutive entries with a different group get a separator
+#   hint   : short right-aligned text (shortcut, version, ...)
+#   when   : callable(ctx) -> bool; False shows the entry greyed out
+#   run    : callable(window) -> None, invoked on click
+# ctx = {"path", "has_img", "real_file", "thumbs", "fullscreen"}
+# ---------------------------------------------------------------------------
+CONTEXT_MENU = [
+    {"label": "打开图片…", "group": "文件", "hint": "Ctrl+O",
+     "run": lambda w: w._open_dialog()},
+    {"label": "粘贴截图", "group": "文件", "hint": "Ctrl+V",
+     "run": lambda w: w._paste()},
+    {"label": "另存为…", "group": "文件", "hint": "Ctrl+S",
+     "when": lambda c: c["has_img"],
+     "run": lambda w: w._save_as()},
+
+    {"label": "复制文件路径", "group": "路径",
+     "when": lambda c: bool(c["path"]),
+     "run": lambda w: _menu_copy_path(w)},
+    {"label": "在文件夹中显示", "group": "路径",
+     "when": lambda c: c["real_file"],
+     "run": lambda w: _menu_reveal(w)},
+
+    {"label": "适应窗口", "group": "视图", "hint": "F",
+     "when": lambda c: c["has_img"],
+     "run": lambda w: w._fit()},
+    {"label": "原始大小", "group": "视图", "hint": "1",
+     "when": lambda c: c["has_img"],
+     "run": lambda w: w._zoom1()},
+    {"label": "旋转 90°", "group": "视图", "hint": "R",
+     "when": lambda c: c["has_img"],
+     "run": lambda w: w._rotate()},
+    {"label": lambda c: "隐藏缩略图" if c["thumbs"] else "缩略图列表",
+     "group": "视图", "hint": "T",
+     "run": lambda w: w._toggle_thumbs()},
+    {"label": lambda c: "退出全屏" if c["fullscreen"] else "全屏查看",
+     "group": "视图", "hint": "F11",
+     "run": lambda w: w._toggle_fullscreen()},
+
+    {"label": "关于 RefLens", "group": "关于", "hint": "v" + APP_VERSION,
+     "run": lambda w: w._show_about()},
+]
+
+
+def _menu_copy_path(window):
+    ok = copy_text(window._menu_path)
+    window.toast.show("已复制文件路径" if ok else "复制失败",
+                      "ok" if ok else "error")
+
+
+def _menu_reveal(window):
+    ok = reveal_in_explorer(window._menu_path)
+    window.toast.show("已打开所在文件夹" if ok else "打开失败",
+                      "ok" if ok else "error")
+
+
+def _menu_panel_image(w, h, header_h):
+    """Rounded RefLens context panel with a soft drop shadow.
+
+    The returned RGBA image carries shadow margins, so the sprite is drawn at
+    (x - MENU_SHADOW_PAD, y - MENU_SHADOW_PAD). Header band, top Mint anchor
+    and border are baked in and clipped to the rounded outline: one texture
+    instead of stacking rectangles that would square off the corners.
+    """
+    pad = MENU_SHADOW_PAD
+    W, H = int(w + pad * 2), int(h + pad * 2)
+    box = [pad, pad, pad + w, pad + h]
+    canvas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+
+    # Shadow sits a few pixels lower, blurred for a soft lift off the canvas.
+    sh = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ImageDraw.Draw(sh).rounded_rectangle(
+        [box[0], box[1] + 4, box[2], box[3] + 4],
+        radius=MENU_RADIUS, fill=C_MENU_SHADOW)
+    canvas.alpha_composite(sh.filter(ImageFilter.GaussianBlur(9)))
+
+    panel = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(panel)
+    d.rounded_rectangle(box, radius=MENU_RADIUS, fill=C_MENU_BG)
+    if header_h:
+        # PIL y grows downward, so the header is the TOP of the panel.
+        d.rectangle([box[0], box[1], box[2], box[1] + header_h],
+                    fill=C_MENU_HEADER)
+    # One anchor: a short Mint rule on the top edge.
+    d.rectangle([box[0] + MENU_PAD, box[1] + 1,
+                 box[0] + MENU_PAD + MENU_ANCHOR_W, box[1] + 3],
+                fill=C_MENU_ANCHOR)
+    d.rounded_rectangle(box, radius=MENU_RADIUS,
+                        outline=C_BORDER_SOFT, width=1)
+    mask = Image.new("L", (W, H), 0)
+    ImageDraw.Draw(mask).rounded_rectangle(box, radius=MENU_RADIUS, fill=255)
+    panel.putalpha(ImageChops.multiply(panel.getchannel("A"), mask))
+    canvas.alpha_composite(panel)
+    return canvas
 
 
 def _supported_extensions():
@@ -334,6 +462,73 @@ def pick_image_folder():
     folder = filedialog.askdirectory()
     root.destroy()
     return folder
+
+
+def copy_text(text):
+    """Copy text to the system clipboard via Win32 API with short retries."""
+    text = str(text)
+    if sys.platform != "win32":
+        return False
+    CF_UNICODETEXT = 13
+    GMEM_MOVEABLE = 0x0002
+    from ctypes import wintypes
+    u32, k32 = ctypes.windll.user32, ctypes.windll.kernel32
+    # Explicit signatures are required on 64-bit Python: without them the
+    # HWND/HANDLE args get truncated and OpenClipboard silently fails.
+    u32.OpenClipboard.argtypes = [wintypes.HWND]
+    u32.OpenClipboard.restype = wintypes.BOOL
+    u32.EmptyClipboard.argtypes = []
+    u32.EmptyClipboard.restype = wintypes.BOOL
+    u32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    u32.SetClipboardData.restype = wintypes.HANDLE
+    u32.CloseClipboard.argtypes = []
+    u32.CloseClipboard.restype = wintypes.BOOL
+    k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    k32.GlobalAlloc.restype = wintypes.HGLOBAL
+    k32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    k32.GlobalLock.restype = wintypes.LPVOID
+    k32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    k32.GlobalUnlock.restype = wintypes.BOOL
+    for _ in range(10):
+        try:
+            if not u32.OpenClipboard(0):
+                time.sleep(0.02)
+                continue
+            try:
+                u32.EmptyClipboard()
+                data = ctypes.create_unicode_buffer(text)
+                h = k32.GlobalAlloc(GMEM_MOVEABLE, ctypes.sizeof(data))
+                ptr = k32.GlobalLock(h)
+                ctypes.memmove(ptr, data, ctypes.sizeof(data))
+                k32.GlobalUnlock(h)
+                if not u32.SetClipboardData(CF_UNICODETEXT, h):
+                    k32.GlobalFree(h)
+                    continue
+            finally:
+                u32.CloseClipboard()
+            return True
+        except Exception:
+            time.sleep(0.02)
+    return False
+
+
+def reveal_in_explorer(path):
+    """Open File Explorer with the file selected (falls back to its folder)."""
+    path = os.path.abspath(path)
+    if not os.path.exists(path):
+        return False
+    try:
+        if sys.platform == "win32":
+            # /select, highlights the file; explorer may return non-zero even
+            # on success, so don't rely on the return code.
+            subprocess.Popen(["explorer", "/select,", path])
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", path])
+        else:
+            subprocess.Popen(["xdg-open", os.path.dirname(path)])
+        return True
+    except Exception:
+        return False
 
 
 def make_checker_canvas(cw, ch, c1, c2, square=16):
@@ -830,6 +1025,27 @@ class ImageWindow(pyglet.window.Window):
         self.title_shapes = ShapeLayer()
         self.title_text = TextLayer()
 
+        # Right-click context menu (recreated on demand; drawn on its own
+        # layers so it sits above everything else).
+        self.menu_shapes = ShapeLayer()
+        self.menu_text = TextLayer()
+        self._menu_open = False
+        self._menu_x = 0.0
+        self._menu_y = 0.0
+        self._menu_items = []          # [{label, action, enabled}]
+        self._menu_path = ""           # path the menu was opened for
+        self._menu_hover = -1
+        self._menu_rect = (0, 0, 0, 0)  # x, y, w, h for hit-testing / dismissal
+        self._menu_rows = []           # registry rows + separators for this popup
+        self._menu_ctx = {}
+        self._menu_panel_sprite = None
+        self._menu_panel_key = None
+
+        # About overlay (opened from the menu, never a permanent control).
+        self.about_shapes = ShapeLayer()
+        self.about_text = TextLayer()
+        self._about_open = False
+
         self._build_btns()
         self._rebuild_checker()
         pyglet.clock.schedule_interval(self._tick, 1 / 60)
@@ -938,6 +1154,8 @@ class ImageWindow(pyglet.window.Window):
         self.text.draw()
         self._draw_toast()
         self._draw_title()
+        self._draw_menu()
+        self._draw_about()
 
     def _draw_canvas(self):
         sp = self.loader.sprite
@@ -1368,7 +1586,28 @@ class ImageWindow(pyglet.window.Window):
             self.close()
 
     def on_mouse_press(self, mx, my, button, mods):
+        if self._about_open:
+            self._close_about()
+            return
         bmy = self.height - my
+
+        # Context menu takes priority while open.
+        if self._menu_open:
+            if button == mouse.RIGHT:
+                self._close_menu()
+                return
+            if button == mouse.LEFT:
+                idx = self._menu_item_at(mx, my)
+                if idx >= 0:
+                    self._menu_action(idx)
+                else:
+                    self._close_menu()
+                return
+
+        if button == mouse.RIGHT:
+            self._open_menu(mx, my)
+            return
+
         if button == mouse.LEFT and self._in_title_zone(my):
             idx = self._title_btn_at(mx, my)
             if idx >= 0:
@@ -1426,6 +1665,11 @@ class ImageWindow(pyglet.window.Window):
             self._user_adjusted = True
 
     def on_mouse_motion(self, mx, my, dx, dy):
+        if self._about_open:
+            return
+        if self._menu_open:
+            self._menu_hover = self._menu_item_at(mx, my)
+            return
         bmy = self.height - my
         self._canvas_hover = (self._cy() <= my < self.height - TOOLBAR_H
                               and not self._in_title_zone(my))
@@ -1457,7 +1701,288 @@ class ImageWindow(pyglet.window.Window):
         for btn in self._nav_btns + self._title_btns:
             btn.hovered = False
 
+    # -- context menu -------------------------------------------------------
+    def _wrap_menu_path(self, text, max_w, max_lines=2):
+        """Wrap a path into at most max_lines lines that fit max_w."""
+        try:
+            from PIL import ImageFont
+            font = ImageFont.truetype("msyh.ttc", T.FS["small"])
+            measure = lambda s: font.getlength(s)
+        except Exception:
+            measure = lambda s: len(s) * T.FS["small"] * 0.72
+        lines, cur = [], ""
+        for ch in text:
+            if measure(cur + ch) <= max_w:
+                cur += ch
+            else:
+                lines.append(cur)
+                cur = ch
+                if len(lines) == max_lines:
+                    break
+        if len(lines) < max_lines and cur:
+            lines.append(cur)
+        if lines:
+            consumed = sum(len(x) for x in lines)
+            if consumed < len(text):
+                last = lines[-1]
+                while measure(last + "…") > max_w and last:
+                    last = last[:-1]
+                lines[-1] = last + "…"
+        return lines or [""]
+
+    def _menu_path_h(self):
+        """Header band: top inset, group label, gap, path lines, bottom inset."""
+        return (MENU_HEADER_TOP + MENU_HEADER_LABEL_H + MENU_HEADER_GAP
+                + len(self._menu_lines) * MENU_PATH_LINE_H
+                + MENU_HEADER_BOTTOM
+                if self._menu_lines else 0)
+
+    def _menu_context(self):
+        """Snapshot of everything a menu entry might need to decide itself."""
+        path = self.loader.path or ""
+        return {
+            "path": path,
+            "has_img": self.loader.source is not None,
+            "real_file": bool(path) and os.path.isfile(path),
+            "thumbs": self.thumbs_visible,
+            "fullscreen": self.fullscreen,
+        }
+
+    def _open_menu(self, mx, my):
+        ctx = self._menu_context()
+        self._menu_path = ctx["path"]
+        self._menu_ctx = ctx
+
+        # Turn the registry into concrete rows. A separator is inserted every
+        # time the group changes; disabled rows stay visible but greyed out.
+        rows, last_group = [], None
+        for entry in CONTEXT_MENU:
+            group = entry.get("group", "")
+            if last_group is not None and group != last_group:
+                rows.append({"sep": True})
+            last_group = group
+            row = dict(entry)
+            label = row.get("label", "")
+            row["label"] = label(ctx) if callable(label) else label
+            cond = row.get("when")
+            row["enabled"] = True if cond is None else bool(cond(ctx))
+            rows.append(row)
+        self._menu_rows = rows
+
+        n_sep = sum(1 for r in rows if r.get("sep"))
+        n_item = len(rows) - n_sep
+        self._menu_lines = self._wrap_menu_path(
+            ctx["path"] or "（剪贴板图片，无磁盘路径）",
+            MENU_W - MENU_PAD * 2) if (ctx["has_img"] or ctx["path"]) else []
+        path_h = self._menu_path_h()
+
+        # Comfortable row height by default; compact only when the window
+        # cannot fit the whole registry (e.g. at the 640x420 minimum size).
+        for row_h in (MENU_ROW_H, MENU_ROW_H_COMPACT):
+            h = path_h + n_sep * MENU_SEP_H + n_item * row_h + MENU_PAD
+            if h <= self.height - 16 or row_h == MENU_ROW_H_COMPACT:
+                break
+        self._menu_row_h = row_h
+
+        # Keep room for the shadow unless the window is too short, in which
+        # case showing the whole menu wins over the soft edge.
+        inset = (MENU_SHADOW_PAD
+                 if h + MENU_SHADOW_PAD * 2 <= self.height else 4)
+        x = max(inset, min(mx, self.width - MENU_W - inset))
+        y = max(inset, min(my, self.height - h - inset))
+        self._menu_x, self._menu_y = x, y
+        self._menu_rect = (x, y, MENU_W, h)
+        self._menu_hover = -1
+        self._menu_open = True
+
+    def _close_menu(self):
+        self._menu_open = False
+        self.menu_shapes.hide_prefix("menu_")
+        self.menu_text.hide_prefix("menu_")
+
+    def _menu_item_at(self, mx, my):
+        """Walk rows top-down; separators occupy space but cannot be hit."""
+        if not self._menu_open:
+            return -1
+        x, y, w, h = self._menu_rect
+        if not (x <= mx <= x + w and y <= my <= y + h):
+            return -1
+        cursor = y + h - self._menu_path_h()
+        for i, row in enumerate(self._menu_rows):
+            rh = MENU_SEP_H if row.get("sep") else self._menu_row_h
+            bottom = cursor - rh
+            if bottom <= my <= cursor:
+                return -1 if row.get("sep") else i
+            cursor = bottom
+        return -1
+
+    def _menu_action(self, idx):
+        if idx < 0 or idx >= len(self._menu_rows):
+            return
+        row = self._menu_rows[idx]
+        if row.get("sep") or not row.get("enabled", True):
+            return
+        self._close_menu()
+        try:
+            row["run"](self)
+        except Exception as exc:
+            self.toast.show(f"操作失败：{str(exc)[:48]}", "error")
+
+    def _draw_menu(self):
+        if not self._menu_open:
+            return
+        x, y, w, h = self._menu_rect
+        s = self.menu_shapes
+        s.hide_prefix("menu_")
+        self.menu_text.hide_prefix("menu_")
+
+        # Rounded panel + soft shadow, cached by size. Drawn before the batch
+        # so it sits behind the hover fills, rules and labels.
+        path_h = self._menu_path_h()
+        key = (int(w), int(h), int(path_h))
+        if self._menu_panel_key != key:
+            img = _menu_panel_image(w, h, path_h)
+            data = pyglet.image.ImageData(img.width, img.height, "RGBA",
+                                          img.tobytes(), pitch=-img.width * 4)
+            self._menu_panel_sprite = pyglet.sprite.Sprite(data)
+            self._menu_panel_key = key
+        sp = self._menu_panel_sprite
+        sp.x, sp.y = x - MENU_SHADOW_PAD, y - MENU_SHADOW_PAD
+        sp.draw()
+
+        # Header: a quiet group label above the full path, both inset from the
+        # rounded edge so the corner curve stays clean.
+        path_top = y + h - MENU_HEADER_TOP
+        if self._menu_lines:
+            self.menu_text.set("menu_header_label", "当前位置", x + MENU_PAD,
+                               path_top - MENU_HEADER_LABEL_H / 2,
+                               C_DIM, T.FS["caption"], ay="center")
+            for i, line in enumerate(self._menu_lines):
+                self.menu_text.set(
+                    f"menu_path_{i}", line, x + MENU_PAD,
+                    path_top - MENU_HEADER_LABEL_H - MENU_HEADER_GAP
+                    - MENU_PATH_LINE_H * (i + 0.5),
+                    C_TEXT_2, T.FS["small"], ay="center")
+            s.line("menu_sep_path", x + MENU_PAD, y + h - path_h,
+                   x + w - MENU_PAD, y + h - path_h,
+                   C_BORDER_SOFT, foreground=True)
+
+        # One pass over registry rows and group separators alike.
+        cursor = y + h - path_h
+        row_h = self._menu_row_h
+        for i, row in enumerate(self._menu_rows):
+            if row.get("sep"):
+                sy = cursor - MENU_SEP_H / 2
+                s.line(f"menu_sep_{i}", x + MENU_PAD + 8, sy,
+                       x + w - MENU_PAD - 8, sy,
+                       C_BORDER_SOFT, foreground=True)
+                cursor -= MENU_SEP_H
+                continue
+            iy = cursor - row_h
+            enabled = row.get("enabled", True)
+            if i == self._menu_hover and enabled:
+                s.rect(f"menu_hover_{i}", x + 6, iy + 3, w - 12, row_h - 4,
+                       C_MENU_HOVER, foreground=True)
+                s.rect(f"menu_bar_{i}", x + 6, iy + 6, 3, row_h - 12,
+                       C_MENU_ANCHOR, foreground=True)
+            col = C_TEXT if enabled else C_DIM
+            self.menu_text.set(f"menu_item_{i}", row["label"], x + MENU_PAD,
+                               iy + row_h / 2, col, T.FS["small"], ay="center")
+            hint = row.get("hint", "")
+            if hint:
+                self.menu_text.set(f"menu_hint_{i}", hint, x + w - MENU_PAD,
+                                   iy + row_h / 2,
+                                   C_DIM if enabled else C_BTN_DISABLED_TEXT,
+                                   T.FS["caption"], ax="right", ay="center",
+                                   font=T.FONT_MONO)
+            cursor = iy
+        s.draw()
+        self.menu_text.draw()
+
+    # -- about overlay ------------------------------------------------------
+    _ABOUT_KEYS = (
+        ("打开图片", "Ctrl+O", "缩放", "滚轮 / + -"),
+        ("粘贴截图", "Ctrl+V", "旋转 90°", "R"),
+        ("另存为", "Ctrl+S", "适应 / 原始", "F / 1"),
+        ("路径信息", "右键", "缩略图 / 全屏", "T / F11"),
+    )
+
+    def _show_about(self):
+        self._close_menu()
+        self._about_open = True
+
+    def _close_about(self):
+        self._about_open = False
+        self.about_shapes.hide_prefix("about_")
+        self.about_text.hide_prefix("about_")
+
+    def _draw_about(self):
+        if not self._about_open:
+            return
+        s = self.about_shapes
+        s.hide_prefix("about_")
+        self.about_text.hide_prefix("about_")
+        s.rect("about_mask", 0, 0, self.width, self.height,
+               C_OVERLAY, foreground=True)
+
+        x = (self.width - ABOUT_W) / 2
+        y = (self.height - ABOUT_H) / 2
+        s.rect("about_card", x, y, ABOUT_W, ABOUT_H,
+               C_MENU_BG, foreground=True)
+        s.line("about_accent", x, y + ABOUT_H, x + ABOUT_W, y + ABOUT_H,
+               C_ACCENT, foreground=True)
+        for edge in ("l", "r", "b"):
+            if edge == "l":
+                p = (x, y, x, y + ABOUT_H)
+            elif edge == "r":
+                p = (x + ABOUT_W, y, x + ABOUT_W, y + ABOUT_H)
+            else:
+                p = (x, y, x + ABOUT_W, y)
+            s.line(f"about_edge_{edge}", *p, C_BORDER, foreground=True)
+
+        top = y + ABOUT_H
+        self.about_text.set("about_title", "RefLens", x + MENU_PAD,
+                            top - 38, C_TEXT, ABOUT_TITLE_FS,
+                            bold=True, ay="center")
+        self.about_text.set("about_ver", "v" + APP_VERSION,
+                            x + ABOUT_W - MENU_PAD, top - 38, C_ACCENT,
+                            T.FS["small"], ax="right", ay="center",
+                            font=T.FONT_MONO)
+        self.about_text.set("about_sub", "Reference Lens · 轻量通用图片查看器",
+                            x + MENU_PAD, top - 64, C_TEXT_2,
+                            T.FS["small"], ay="center")
+        s.line("about_sep_top", x + MENU_PAD, top - 84,
+               x + ABOUT_W - MENU_PAD, top - 84,
+               C_BORDER_SOFT, foreground=True)
+
+        col_x = (x + MENU_PAD, x + ABOUT_W / 2 + 4)
+        for i, (left, left_key, right, right_key) in enumerate(self._ABOUT_KEYS):
+            ry = top - 108 - i * ABOUT_ROW_H
+            self.about_text.set(f"about_l_{i}", left, col_x[0], ry,
+                                C_TEXT_2, T.FS["small"], ay="center")
+            self.about_text.set(f"about_lk_{i}", left_key, col_x[1] - 24, ry,
+                                C_ACCENT, T.FS["small"],
+                                ax="right", ay="center")
+            self.about_text.set(f"about_r_{i}", right,
+                                x + ABOUT_W / 2 + 12, ry,
+                                C_TEXT_2, T.FS["small"], ay="center")
+            self.about_text.set(f"about_rk_{i}", right_key,
+                                x + ABOUT_W - MENU_PAD, ry,
+                                C_ACCENT, T.FS["small"],
+                                ax="right", ay="center")
+
+        s.line("about_sep_bot", x + MENU_PAD, y + 50,
+               x + ABOUT_W - MENU_PAD, y + 50,
+               C_BORDER_SOFT, foreground=True)
+        self.about_text.set("about_foot", "右键可访问全部功能  ·  点击任意处或 Esc 关闭",
+                            x + ABOUT_W / 2, y + 27, C_DIM,
+                            T.FS["caption"], ax="center", ay="center")
+        s.draw()
+        self.about_text.draw()
+
     def on_mouse_scroll(self, mx, my, sx, sy):
+        if self._menu_open or self._about_open:
+            return
         if self._in_thumbs(my):
             max_off = max(0.0, len(self.thumb_items) * THUMB_ITEM_W
                           - self.width + 16)
@@ -1474,7 +1999,11 @@ class ImageWindow(pyglet.window.Window):
 
     def on_key_press(self, sym, mods):
         if sym == key.ESCAPE:
-            if self.fullscreen:
+            if self._about_open:
+                self._close_about()
+            elif self._menu_open:
+                self._close_menu()
+            elif self.fullscreen:
                 self._toggle_fullscreen()
             else:
                 self.close()

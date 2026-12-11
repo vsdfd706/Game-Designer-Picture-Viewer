@@ -35,6 +35,8 @@ echo Building EXE...
 "%PY%" -m PyInstaller --onefile --noconsole --name RefLens ^
     --icon app.ico ^
     --hidden-import PIL.ImageGrab ^
+    --hidden-import PIL.ImageFilter ^
+    --hidden-import PIL.ImageChops ^
     --hidden-import pyglet ^
     --hidden-import pyglet.gl ^
     --hidden-import pyglet.graphics ^
@@ -47,6 +49,9 @@ echo Building EXE...
     --hidden-import ui ^
     --hidden-import ui.theme ^
     --hidden-import ui.widgets ^
+    --add-data "assets\fonts\HarmonyOS_Sans_SC_Regular.ttf;assets/fonts" ^
+    --add-data "assets\fonts\HarmonyOS_Sans_SC_Bold.ttf;assets/fonts" ^
+    --add-data "assets\fonts\LICENSE.txt;assets/fonts" ^
     --collect-all pyglet ^
     gameview.py
 
