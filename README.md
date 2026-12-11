@@ -1,6 +1,6 @@
-# 图片查看器（Image Viewer）
+# RefLens
 
-一个轻量的通用图片查看器。界面保持极简：没有工具栏、没有系统标题栏、图片无边框；打开、切换、缩放、旋转、全屏、缩略图都通过快捷键或鼠标完成，不增加常驻控件。
+一个轻量的通用图片查看器。名字取自 *Reference Lens*——看参考图的那块镜子。界面保持极简：没有工具栏、没有系统标题栏、图片无边框；打开、切换、缩放、旋转、全屏、缩略图都通过快捷键或鼠标完成，不增加常驻控件。
 
 ## 功能
 
@@ -38,7 +38,7 @@
 
 ### 一键启动
 
-双击项目目录下的 `run.bat` 或 `打开图片查看器.bat`。脚本会自动查找 Python、检查依赖并打开查看器。
+双击项目目录下的 `run.bat` 或 `启动RefLens.bat`。脚本会自动查找 Python、检查依赖并打开查看器。
 
 ### 手动运行
 
@@ -53,7 +53,7 @@ python gameview.py
 
 ### 打包成 EXE
 
-双击 `build.bat`，输出 `dist/ImageViewer.exe`，可复制到未安装 Python 的 Windows 电脑使用。
+双击 `build.bat`，输出 `dist/RefLens.exe`，可复制到未安装 Python 的 Windows 电脑使用。
 
 ## 常见问题
 
@@ -73,7 +73,7 @@ README.md              本文档
 DESIGN.md              界面设计规范
 run.bat                Windows 一键启动
 build.bat              打包单文件 EXE
-打开图片查看器.bat      双击入口
+启动RefLens.bat         双击入口
 app.ico                应用图标
 ```
 

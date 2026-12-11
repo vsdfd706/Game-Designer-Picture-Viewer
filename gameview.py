@@ -1,4 +1,4 @@
-"""图片查看器 — 轻量的通用图片浏览工具。
+"""RefLens — 轻量的通用图片浏览工具。
 
 界面保持已调好的极简布局：无工具栏、无边框、顶边悬停控制条、边缘翻页箭头、
 图片无边框。打开 / 缩放 / 旋转 / 全屏 / 缩略图均为按需操作，不增加常驻控件。
@@ -762,7 +762,7 @@ class ImageLoader:
 
 class ImageWindow(pyglet.window.Window):
     def __init__(self):
-        super().__init__(WIN_W, WIN_H, caption="图片查看器",
+        super().__init__(WIN_W, WIN_H, caption="RefLens",
                          resizable=True, vsync=True,
                          style=self.WINDOW_STYLE_BORDERLESS)
         try:
@@ -916,11 +916,11 @@ class ImageWindow(pyglet.window.Window):
                 self._user_adjusted = False
             self.error_info = None
             if payload == "full":
-                self.set_caption(f"图片查看器 — {os.path.basename(self.loader.path)}")
+                self.set_caption(f"RefLens — {os.path.basename(self.loader.path)}")
         elif kind == "error":
             self.error_info = payload
             self.loader.clear()
-            self.set_caption("图片查看器")
+            self.set_caption("RefLens")
             self.toast.show(payload[0], "error")
 
     def on_draw(self):
@@ -1017,7 +1017,7 @@ class ImageWindow(pyglet.window.Window):
             self.text.set("ph_hint", hint, cx, cy - 30, C_DIM,
                           T.FS["caption"], ax="center", ay="center")
         elif not self.loader.path:
-            self.text.set("ph_title", "图片查看器", cx, cy + 24, C_TEXT_2,
+            self.text.set("ph_title", "RefLens", cx, cy + 24, C_TEXT_2,
                           T.FS["title"], ax="center", ay="center")
             self.text.set("ph_detail", "打开一张图片开始浏览", cx, cy - 2,
                           C_DIM, T.FS["small"], ax="center", ay="center")
@@ -1076,7 +1076,7 @@ class ImageWindow(pyglet.window.Window):
                                 (*tcol[:3], int(tcol[3] * a)),
                                 T.FS["small"], ax="center", ay="center")
 
-        name = os.path.basename(self.loader.path) if self.loader.path else "图片查看器"
+        name = os.path.basename(self.loader.path) if self.loader.path else "RefLens"
         limit = max(8, (W - 4 * TITLE_BTN_W - 32) // 12)
         if len(name) > limit:
             name = name[:limit - 1] + "…"
@@ -1647,7 +1647,7 @@ class ImageWindow(pyglet.window.Window):
         if path in self.file_list:
             self.file_idx = self.file_list.index(path)
         self._build_thumbs(folder)
-        self.set_caption(f"图片查看器 — {os.path.basename(path)}")
+        self.set_caption(f"RefLens — {os.path.basename(path)}")
         self.toast.show(f"已保存：{os.path.basename(path)}", "ok")
 
     def _open_dialog(self):

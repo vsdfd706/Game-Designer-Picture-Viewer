@@ -26,13 +26,13 @@ echo Using Python: %PY%
 echo Cleaning old build cache...
 if exist build rmdir /s /q build
 if exist dist rmdir /s /q dist
-if exist ImageViewer.spec del ImageViewer.spec
+if exist RefLens.spec del RefLens.spec
 
 echo Installing dependencies...
 "%PY%" -m pip install -U Pillow pyinstaller pyglet
 
 echo Building EXE...
-"%PY%" -m PyInstaller --onefile --noconsole --name ImageViewer ^
+"%PY%" -m PyInstaller --onefile --noconsole --name RefLens ^
     --icon app.ico ^
     --hidden-import PIL.ImageGrab ^
     --hidden-import pyglet ^
@@ -51,8 +51,8 @@ echo Building EXE...
     gameview.py
 
 echo Done!
-if exist dist\ImageViewer.exe (
-    echo SUCCESS: dist\ImageViewer.exe
+if exist dist\RefLens.exe (
+    echo SUCCESS: dist\RefLens.exe
     explorer dist
 ) else (
     echo FAILED: check errors above
